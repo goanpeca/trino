@@ -14,14 +14,17 @@
 
 package io.trino.cost;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.inject.Inject;
 import io.trino.Session;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.GroupReference;
 import io.trino.sql.planner.iterative.rule.DetermineJoinDistributionType;
 import io.trino.sql.planner.iterative.rule.ReorderJoins;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanVisitor;
 import io.trino.sql.planner.plan.SemiJoinNode;
@@ -30,8 +33,12 @@ import io.trino.sql.planner.plan.UnionNode;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.SystemSessionProperties.isUsePartitioningInJoinCost;
 import static io.trino.cost.LocalCostEstimate.addPartialComponents;
 import static java.util.Objects.requireNonNull;
 
@@ -126,12 +133,65 @@ public class CostCalculatorWithEstimatedExchanges
         @Override
         public LocalCostEstimate visitJoin(JoinNode node, Void context)
         {
+            boolean replicated = Objects.equals(node.getDistributionType(), Optional.of(JoinNode.DistributionType.REPLICATED));
+            if (!replicated && isUsePartitioningInJoinCost(session)) {
+                return calculatePartitionedJoinExchangeCost(node, stats);
+            }
             return calculateJoinExchangeCost(
                     node.getLeft(),
                     node.getRight(),
                     stats,
-                    Objects.equals(node.getDistributionType(), Optional.of(JoinNode.DistributionType.REPLICATED)),
+                    replicated,
                     taskCountEstimator.estimateSourceDistributedTaskCount(session));
+        }
+
+        /**
+         * As {@link #calculateJoinExchangeCost}, except that an input already partitioned on its
+         * join keys is not charged for being repartitioned. AddExchanges asks for each side to be
+         * partitioned on the join keys and leaves out the exchange when the side already is, so
+         * charging for it makes every plan that keeps a partitioning look worse than it runs.
+         */
+        private static LocalCostEstimate calculatePartitionedJoinExchangeCost(JoinNode node, StatsProvider stats)
+        {
+            PlanNode probe = node.getLeft();
+            PlanNode build = node.getRight();
+            double probeSizeInBytes = stats.getStats(probe).getOutputSizeInBytes(probe.getOutputSymbols());
+            double buildSizeInBytes = stats.getStats(build).getOutputSizeInBytes(build.getOutputSymbols());
+
+            Set<Symbol> probeKeys = node.getCriteria().stream().map(EquiJoinClause::getLeft).collect(toImmutableSet());
+            Set<Symbol> buildKeys = node.getCriteria().stream().map(EquiJoinClause::getRight).collect(toImmutableSet());
+
+            LocalCostEstimate probeCost = keepsPartitioningOn(probe, probeKeys)
+                    ? LocalCostEstimate.zero()
+                    : calculateRemoteRepartitionCost(probeSizeInBytes);
+            LocalCostEstimate buildRemoteRepartitionCost = keepsPartitioningOn(build, buildKeys)
+                    ? LocalCostEstimate.zero()
+                    : calculateRemoteRepartitionCost(buildSizeInBytes);
+            LocalCostEstimate buildLocalRepartitionCost = calculateLocalRepartitionCost(buildSizeInBytes);
+            return addPartialComponents(probeCost, buildRemoteRepartitionCost, buildLocalRepartitionCost);
+        }
+
+        private static boolean keepsPartitioningOn(PlanNode node, Set<Symbol> keys)
+        {
+            return !keys.isEmpty() && outputPartitioning(node).containsAll(keys);
+        }
+
+        /**
+         * What a plan comes out partitioned on, as far as it can be told before exchanges are added:
+         * the join keys when a join partitions both sides, and whatever the probe was partitioned on
+         * when it broadcasts. Both sides of an equality are included, since they hold the same values.
+         */
+        private static Set<Symbol> outputPartitioning(PlanNode node)
+        {
+            if (node instanceof JoinNode joinNode && joinNode.getDistributionType().isPresent()) {
+                if (joinNode.getDistributionType().get() == JoinNode.DistributionType.PARTITIONED) {
+                    return joinNode.getCriteria().stream()
+                            .flatMap(clause -> Stream.of(clause.getLeft(), clause.getRight()))
+                            .collect(toImmutableSet());
+                }
+                return outputPartitioning(joinNode.getLeft());
+            }
+            return ImmutableSet.of();
         }
 
         @Override
